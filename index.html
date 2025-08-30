@@ -1,0 +1,167 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<title>Watch Poker</title>
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<style>
+    html,body{margin:0;height:100%;font-family:-apple-system,BlinkMacSystemFont,"Helvetica Neue",Helvetica,Arial,sans-serif;font-size:17px;background:#fff;color:#000}
+    body{display:flex;align-items:center;justify-content:center;flex-direction:column}
+    .screen{max-width:272px;text-align:center}
+    button{-webkit-appearance:none;border:none;background:#0a84ff;color:#fff;padding:12px 24px;border-radius:22px;font-size:18px;margin:4px 0 0}
+    .card{display:inline-block;width:36px;height:48px;background:#fff;border:1px solid #ccc;border-radius:5px;font-weight:bold;font-size:16px;line-height:22px;margin:1px 3px;box-shadow:0 1px 2px rgba(0,0,0,.2)}
+    .red{color:#ff2d55}
+    .black{color:#000}
+    .chip{margin:0 2px;font-size:14px;color:#ff9500}
+    .tiny{font-size:12px;color:#666;margin-top:6px}
+</style>
+</head>
+<body>
+<script>
+/* ---------- 基础 ---------- */
+const SUITS = ['♠','♥','♦','♣'];
+const RANKS = ['2','3','4','5','6','7','8','9','T','J','Q','K','A'];
+const DECK = [];
+for (const s of SUITS) for (const r of RANKS) DECK.push(r + s);
+const shuffle = a => {for (let i = a.length - 1; i > 0; i--){ const j = Math.floor(Math.random() * (i + 1)); [a[i],a[j]]=[a[j],a[i]];} return a;};
+const render = html => document.body.innerHTML = html;
+const card = txt => `<span class="card ${'♥♦'.includes(txt[1])?'red':'black'}">${txt[0]}<br>${txt[1]}</span>`;
+let pot, stage, deck, playerHand, botHand, board, playerStack, botStack, toCall, minRaise, actor;
+
+/* ---------- 牌力 ---------- */
+const VAL = {2:2,3:3,4:4,5:5,6:6,7:7,8:8,9:9,T:10,J:11,Q:12,K:13,A:14};
+function eval7(cs){
+    const counts={}, vals=[];
+    cs.forEach(c=>{const v=VAL[c[0]]; counts[v]=(counts[v]||0)+1;});
+    const sorted = Object.entries(counts).sort((a,b)=>b[1]-a[1]||b[0]-a[0]);
+    const ranks = sorted.map(x=>+x[0]);
+    const isStr = (arr=>{
+        const uniq=[...new Set(arr)].sort((a,b)=>b-a);
+        for(let i=0;i<=uniq.length-5;i++) if(uniq[i]-uniq[i+4]===4) return uniq[i];
+        if(uniq.includes(14)&&[5,4,3,2].every(x=>uniq.includes(x))) return 5;
+        return 0;
+    })(cs.map(c=>VAL[c[0]]));
+    const flushSuit = (()=>{const s={}; cs.forEach(c=>s[c[1]]=(s[c[1]]||0)+1); for(const k in s) if(s[k]>=5) return k;})();
+    const flushCards = flushSuit?cs.filter(c=>c[1]===flushSuit):cs;
+    const flushStraight = isStr && flushSuit && flushCards.map(c=>VAL[c[0]]).includes(isStr);
+    if(flushStraight) return [8,isStr];
+    if(sorted[0][1]===4) return [7,ranks[0],ranks[1]];
+    if(sorted[0][1]===3 && sorted[1][1]===2) return [6,ranks[0],ranks[1]];
+    if(flushSuit) return [5,...flushCards.map(c=>VAL[c[0]]).sort((a,b)=>b-a).slice(0,5)];
+    if(isStr) return [4,isStr];
+    if(sorted[0][1]===3) return [3,...ranks.slice(0,3)];
+    if(sorted[0][1]===2 && sorted[1][1]===2) return [2,...ranks.slice(0,3)];
+    if(sorted[0][1]===2) return [1,...ranks.slice(0,4)];
+    return [0,...ranks.slice(0,5)];
+}
+function bestHand(hole,board){
+    const all = hole.concat(board);
+    let best = [-1];
+    for(let a=0;a<all.length-4;a++)
+     for(let b=a+1;b<all.length-3;b++)
+      for(let c=b+1;c<all.length-2;c++)
+       for(let d=c+1;d<all.length-1;d++)
+        for(let e=d+1;e<all.length;e++){
+            const hand=[all[a],all[b],all[c],all[d],all[e]];
+            const ev=eval7(hand);
+            if(ev.join()>best.join()) best=ev;
+        }
+    return best;
+}
+
+/* ---------- 游戏流程 ---------- */
+function welcome(){
+    render(`<div class="screen">
+        <h1>Watch Poker</h1>
+        <p>选难度</p>
+        <button onclick="setDiff(0)">简单</button>
+        <button onclick="setDiff(1)">中等</button>
+        <button onclick="setDiff(2)">困难</button>
+    </div>`);
+}
+function setDiff(d){
+    playerStack=botStack=1000;
+    startHand();
+}
+function startHand(){
+    pot=100; playerStack-=50; botStack-=50;
+    deck=shuffle([...DECK]);
+    playerHand=[deck.pop(),deck.pop()];
+    botHand=[deck.pop(),deck.pop()];
+    board=[]; stage=0; toCall=50; minRaise=100; actor='player';
+    actionScreen();
+}
+function actionScreen(){
+    const canCheck=toCall===0;
+    const btns=actor==='player'
+        ? (canCheck
+            ? `<button onclick="check()">过牌</button><button onclick="bet()">加注 ${minRaise}</button>`
+            : `<button onclick="fold()">弃牌</button><button onclick="call()">跟注 ${toCall}</button><button onclick="bet()">加注 ${minRaise}</button>`)
+        : `<p>对手思考中…</p>`;
+    render(`<div class="screen">
+        <p>底池 <span class="chip">${pot}</span></p>
+        <p>你的手牌<br>${playerHand.map(card).join('')}</p>
+        ${board.length?`<p>公共牌<br>${board.map(card).join('')}</p>`:''}
+        ${btns}
+        <p class="tiny">你 ${playerStack} | 对手 ${botStack}</p>
+    </div>`);
+    if(actor==='bot') setTimeout(botAction,800);
+}
+function fold(){ botStack+=pot; render(`<div class="screen"><p>你弃牌<br>对手得 ${pot}</p><button onclick="startHand()">再来</button></div>`); }
+function call(){
+    const amt=Math.min(toCall,playerStack);
+    playerStack-=amt; pot+=amt; toCall=0;
+    actor='bot'; actionScreen();
+}
+function check(){ actor='bot'; nextStage(); }
+function bet(){
+    const amt=Math.min(minRaise,playerStack-toCall);
+    playerStack-=(toCall+amt); pot+=(toCall+amt); lastRaise=amt; minRaise=amt; toCall=amt;
+    actor='bot'; actionScreen();
+}
+function botAction(){
+    const str=Math.random();
+    let action;
+    if(str<0.25) action=0; else if(str<0.7) action=1; else action=2;
+    if(action===0 || botStack<toCall){
+        playerStack+=pot;
+        render(`<div class="screen"><p>对手弃牌<br>你得 ${pot}</p><button onclick="startHand()">再来</button></div>`);
+    }else if(action===1){
+        const amt=Math.min(toCall,botStack);
+        botStack-=amt; pot+=amt; toCall=0;
+        nextStage();
+    }else{
+        const amt=Math.min(minRaise,botStack-toCall);
+        botStack-=(toCall+amt); pot+=(toCall+amt); lastRaise=amt; minRaise=amt; toCall=amt;
+        actor='player'; actionScreen();
+    }
+}
+function nextStage(){
+    stage++;
+    if(stage===1) board.push(deck.pop(),deck.pop(),deck.pop());
+    else if(stage===2) board.push(deck.pop());
+    else if(stage===3) board.push(deck.pop());
+    else return showdown();
+    toCall=0; minRaise=50; actor='player'; actionScreen();
+}
+function showdown(){
+    const p=bestHand(playerHand,board);
+    const b=bestHand(botHand,board);
+    const cmp=p.join().localeCompare(b.join());
+    let winner;
+    if(cmp>0) winner='player'; else if(cmp<0) winner='bot'; else winner='tie';
+    if(winner==='tie'){playerStack+=pot/2;botStack+=pot/2;}
+    else if(winner==='player') playerStack+=pot;
+    else botStack+=pot;
+    render(`<div class="screen">
+        <p>摊牌</p>
+        <p>你: ${playerHand.map(card).join('')}<br>对手: ${botHand.map(card).join('')}</p>
+        <p>公共牌<br>${board.map(card).join('')}</p>
+        <p>${winner==='tie'?'平局':(winner==='player'?'你赢了':'对手赢了')} ${pot}</p>
+        <button onclick="startHand()">再来</button>
+    </div>`);
+}
+welcome();
+</script>
+</body>
+</html>
